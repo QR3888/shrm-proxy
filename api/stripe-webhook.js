@@ -110,10 +110,13 @@ async function recordPaidStart(userId, startedAtIso) {
 // without access (as happened on 22 Sep 2026).
 const SYSTEME_API_URL = 'https://api.systeme.io/api';
 
+// All three plans share one tag. Rule 1 fires on it to unsubscribe the customer
+// from the trial campaign and send the paid welcome. The plan itself is segmented
+// from the paid_plan custom field, written twice daily by systeme-paid-sync.
 const PAID_TAG_NAMES = {
-  monthly:   'SHRM App - Paid Monthly',
-  quarterly: 'SHRM App - Paid Quarterly',
-  annual:    'SHRM App - Paid Annual',
+  monthly:   'SHRM App - Paid',
+  quarterly: 'SHRM App - Paid',
+  annual:    'SHRM App - Paid',
 };
 
 async function systemeRequest(path, options = {}) {
