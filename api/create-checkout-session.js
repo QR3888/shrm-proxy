@@ -162,6 +162,7 @@ export default async function handler(req, res) {
       mode: 'subscription',
       ui_mode: 'embedded_page',
       line_items: [{ price: priceId, quantity: 1 }],
+      allow_promotion_codes: true,
       customer_email: email,
       client_reference_id: userId,
       metadata: { userId, plan },
