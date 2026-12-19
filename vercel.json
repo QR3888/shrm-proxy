@@ -1,0 +1,5 @@
+{
+  "crons": [
+    { "path": "/api/expire-onetime-access", "schedule": "17 6 * * *" }
+  ]
+}
