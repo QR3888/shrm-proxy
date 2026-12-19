@@ -219,6 +219,190 @@ function subPlan(sub) {
 const ACTIVE_STATUSES   = new Set(['active', 'trialing']);
 const INACTIVE_STATUSES = new Set(['canceled', 'unpaid', 'incomplete_expired']);
 
+// ── One-time tier purchases (1 Month / 3 Months / Lifetime) ───────────────────
+// Added alongside the existing subscription handling above, which this section
+// never touches. A one-time purchase is a Checkout Session in `payment` mode
+// (as opposed to the `subscription` mode the handler above has always assumed),
+// so every branch below is reached only via that mode check in the
+// checkout.session.completed case further down.
+
+// Mirrors ONE_TIME_TIERS_TEST_EMAILS in app.js. Keep both lists in sync if the
+// test account ever changes — this is the server-side copy that actually gates
+// which test-mode purchases are allowed to touch real user data.
+const ONE_TIME_TEST_ALLOWLIST = ['angelogonsalves+tggtest@hotmail.com'];
+
+const ONE_TIME_PLAN_MONTHS = { '1_month': 1, '3_months': 3 }; // 'lifetime' has no end date
+const ONE_TIME_VALID_PLANS = new Set(['1_month', '3_months', 'lifetime']);
+
+function _onetimeBuyerEmail(session) {
+  return (session?.customer_details?.email || session?.customer_email || '').trim().toLowerCase();
+}
+
+// Verifies the raw body against whichever signing secret matches — live first,
+// then test. A live event only ever verifies against the live secret and vice
+// versa, so trying both is safe: at most one can succeed for a given payload.
+function _verifyStripeEvent(stripe, rawBody, sig, liveSecret, testSecret) {
+  let lastErr = null;
+  if (liveSecret) {
+    try { return stripe.webhooks.constructEvent(rawBody, sig, liveSecret); }
+    catch (e) { lastErr = e; }
+  }
+  if (testSecret) {
+    try { return stripe.webhooks.constructEvent(rawBody, sig, testSecret); }
+    catch (e) { lastErr = e; }
+  }
+  throw lastErr || new Error('No webhook secret configured');
+}
+
+// Adds N months to a date, clamping the day so e.g. 31 Jan + 1 month lands on
+// 28/29 Feb instead of rolling over into March. All arithmetic in UTC so the
+// stored timestamp never depends on the server's local timezone.
+function _addMonthsClamped(date, months) {
+  const d = new Date(date.getTime());
+  const targetIndex = d.getUTCMonth() + months;
+  const targetYear   = d.getUTCFullYear() + Math.floor(targetIndex / 12);
+  const targetMonth  = ((targetIndex % 12) + 12) % 12;
+  const daysInTarget = new Date(Date.UTC(targetYear, targetMonth + 1, 0)).getUTCDate();
+  const day = Math.min(d.getUTCDate(), daysInTarget);
+  return new Date(Date.UTC(targetYear, targetMonth, day, d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds()));
+}
+
+// Reads the current row for a one-time purchase so premium time can be added
+// to whatever the buyer already has, instead of resetting it.
+async function supabaseGetUserOnce(userId, columns) {
+  const url = `${process.env.SUPABASE_URL}/rest/v1/users?id=eq.${encodeURIComponent(userId)}&select=${encodeURIComponent(columns)}`;
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const resp = await fetch(url, { headers: { apikey: key, Authorization: `Bearer ${key}` } });
+  if (!resp.ok) {
+    const detail = await resp.text().catch(() => '');
+    console.error('[webhook] Supabase GET failed with status:', resp.status, 'detail:', detail);
+    throw new Error('Supabase read failed');
+  }
+  const rows = await resp.json().catch(() => []);
+  return Array.isArray(rows) ? (rows[0] || null) : null;
+}
+
+// Idempotency ledger: one row per applied Checkout Session, keyed by a unique
+// session_id. Stripe can resend the same event on retry, so a 409 here means
+// "already applied" — not an error — and the caller skips granting again. Any
+// other failure throws so the caller 500s and Stripe retries the whole event.
+async function recordOnetimePurchaseOnce(session, plan, packApplied, isTestEvent) {
+  const url = `${process.env.SUPABASE_URL}/rest/v1/onetime_purchases`;
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: {
+      apikey:          key,
+      Authorization:   `Bearer ${key}`,
+      'Content-Type':  'application/json',
+      Prefer:          'return=minimal',
+    },
+    body: JSON.stringify({
+      session_id:   session.id,
+      user_id:      session.metadata?.userId || session.client_reference_id || null,
+      plan,
+      pack:         packApplied,
+      livemode:     !isTestEvent,
+      amount_total: typeof session.amount_total === 'number' ? session.amount_total : null,
+    }),
+  });
+  if (resp.status === 409) return false; // unique violation on session_id — already processed
+  if (!resp.ok) {
+    const detail = await resp.text().catch(() => '');
+    console.error('[webhook] onetime_purchases insert failed:', resp.status, detail);
+    throw new Error('Supabase write failed');
+  }
+  return true;
+}
+
+// Grants (or extends) access for a one-time 1 Month / 3 Months / Lifetime
+// purchase. Only ever reached for Checkout Sessions in `payment` mode — the
+// subscription handling above is completely untouched by this function.
+async function handleOnetimeCheckoutCompleted(res, session, isTestEvent) {
+  const userId = session.metadata?.userId || session.client_reference_id || null;
+  const plan   = session.metadata?.plan   || null;
+
+  if (!userId || !ONE_TIME_VALID_PLANS.has(plan)) {
+    console.warn('[webhook] one-time checkout.session.completed: missing/unrecognised userId or plan — ignoring. plan=' + plan);
+    return res.status(200).json({ received: true });
+  }
+  if (session.payment_status !== 'paid') {
+    console.warn('[webhook] one-time checkout.session.completed: payment_status is', session.payment_status, '— ignoring');
+    return res.status(200).json({ received: true });
+  }
+
+  // 'pack' is the simple name; 'pack_added' is what create-onetime-checkout-
+  // session.js actually writes today — accept either so the two files can
+  // never silently drift out of sync. Lifetime always counts as including the
+  // pack, regardless of what the session says.
+  const packAdded   = session.metadata?.pack === 'true' || session.metadata?.pack_added === 'true';
+  const packApplied = packAdded || plan === 'lifetime';
+
+  let fresh;
+  try {
+    fresh = await recordOnetimePurchaseOnce(session, plan, packApplied, isTestEvent);
+  } catch (e) {
+    throw e; // let the outer handler 500 so Stripe retries
+  }
+  if (!fresh) {
+    console.log('[webhook] one-time checkout.session.completed: session', session.id, 'already applied — skipping');
+    return res.status(200).json({ received: true });
+  }
+
+  const purchaseDate = new Date(toIso(session.created) || Date.now());
+
+  const current = await supabaseGetUserOnce(
+    userId,
+    'subscription_status,subscription_period_end,coach_tgg_until,success_pack_purchased,stripe_subscription_id'
+  );
+  if (!current) {
+    console.warn('[webhook] one-time checkout.session.completed: no user row for userId', userId);
+    return res.status(200).json({ received: true });
+  }
+
+  const patch = {
+    subscription_status:               'premium',
+    subscription_plan:                 plan,
+    subscription_cancel_at_period_end: false,
+    payment_issue:                     false,
+  };
+
+  if (plan === 'lifetime') {
+    // No end date — ever. Coach TGG is the one part of Lifetime that is
+    // time-boxed, tracked separately so it can lapse without touching the
+    // premium access itself.
+    patch.subscription_period_end = null;
+    const coachBase = (current.coach_tgg_until && new Date(current.coach_tgg_until) > purchaseDate)
+      ? new Date(current.coach_tgg_until)
+      : purchaseDate;
+    patch.coach_tgg_until = _addMonthsClamped(coachBase, 12).toISOString();
+  } else {
+    // Stack onto whatever time is left, rather than resetting it.
+    const existingEnd = current.subscription_period_end ? new Date(current.subscription_period_end) : null;
+    const base = (existingEnd && existingEnd > purchaseDate) ? existingEnd : purchaseDate;
+    patch.subscription_period_end = _addMonthsClamped(base, ONE_TIME_PLAN_MONTHS[plan]).toISOString();
+    // Coach TGG end date is a Lifetime-only concept — never set or cleared here.
+  }
+
+  if (packApplied && current.success_pack_purchased !== true) {
+    patch.success_pack_purchased = true;
+  }
+  if (session.customer) patch.stripe_customer_id = session.customer;
+
+  const updated = await supabasePatchUsers(`id=eq.${encodeURIComponent(userId)}`, patch);
+  if (updated === 0) {
+    console.warn('[webhook] one-time checkout.session.completed: patch matched no row for userId', userId);
+    return res.status(200).json({ received: true });
+  }
+
+  console.log(
+    '[webhook] one-time checkout.session.completed: granted', plan,
+    packApplied ? '+ pack' : '(no pack)',
+    isTestEvent ? '(test mode)' : '(live)'
+  );
+  return res.status(200).json({ received: true });
+}
+
 // ── Handler ───────────────────────────────────────────────────────────────────
 export default async function handler(req, res) {
   // Method guard — Stripe only ever POSTs.
@@ -227,9 +411,12 @@ export default async function handler(req, res) {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  // Required configuration (never hardcoded).
-  const secretKey     = process.env.STRIPE_SECRET_KEY;
-  const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+  // Required configuration (never hardcoded). STRIPE_TEST_WEBHOOK_SECRET is
+  // intentionally NOT required here — until it's configured, test-mode events
+  // simply fail signature verification below and are harmlessly rejected.
+  const secretKey         = process.env.STRIPE_SECRET_KEY;
+  const webhookSecret     = process.env.STRIPE_WEBHOOK_SECRET;
+  const testWebhookSecret = process.env.STRIPE_TEST_WEBHOOK_SECRET || null;
   if (!secretKey || !webhookSecret || !process.env.SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
     console.error('[webhook] Missing required environment configuration');
     return res.status(500).json({ error: 'Server configuration error' });
@@ -242,11 +429,25 @@ export default async function handler(req, res) {
   try {
     const rawBody = await readRawBody(req);
     const sig     = req.headers['stripe-signature'];
-    event = stripe.webhooks.constructEvent(rawBody, sig, webhookSecret);
+    event = _verifyStripeEvent(stripe, rawBody, sig, webhookSecret, testWebhookSecret);
   } catch (err) {
     // Never trust an unverified webhook.
     console.warn('[webhook] Signature verification failed:', err?.message || 'error');
     return res.status(400).json({ error: 'Invalid signature' });
+  }
+
+  // ── Test-mode traffic is only ever allowed through for an allow-listed
+  //    one-time test purchase. Everything else test-mode is acknowledged and
+  //    dropped here so it can never touch real user data or retry forever.
+  if (event.livemode === false) {
+    const _obj = event.data?.object;
+    const qualifies = event.type === 'checkout.session.completed'
+      && _obj?.mode === 'payment'
+      && ONE_TIME_TEST_ALLOWLIST.includes(_onetimeBuyerEmail(_obj));
+    if (!qualifies) {
+      console.log('[webhook] Test-mode event ignored:', event.type, '— not an allow-listed one-time test purchase');
+      return res.status(200).json({ received: true });
+    }
   }
 
   // ── Event handling ─────────────────────────────────────────────────────────
@@ -256,6 +457,13 @@ export default async function handler(req, res) {
       // ── User has paid: grant premium ───────────────────────────────────────
       case 'checkout.session.completed': {
         const session = event.data.object;
+
+        // One-time 1 Month / 3 Months / Lifetime purchase — separate handling,
+        // the existing subscription flow below is completely untouched by it.
+        if (session.mode === 'payment') {
+          return await handleOnetimeCheckoutCompleted(res, session, event.livemode === false);
+        }
+
         const userId  = session.metadata?.userId || session.client_reference_id;
         const plan    = session.metadata?.plan || null;
 
