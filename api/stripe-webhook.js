@@ -231,7 +231,6 @@ const INACTIVE_STATUSES = new Set(['canceled', 'unpaid', 'incomplete_expired']);
 // which test-mode purchases are allowed to touch real user data.
 const ONE_TIME_TEST_ALLOWLIST = ['angelogonsalves+tggtest@hotmail.com'];
 
-const ONE_TIME_PLAN_MONTHS = { '1_month': 1, '3_months': 3 }; // 'lifetime' has no end date
 const ONE_TIME_VALID_PLANS = new Set(['1_month', '3_months', 'lifetime']);
 
 function _onetimeBuyerEmail(session) {
@@ -254,40 +253,14 @@ function _verifyStripeEvent(stripe, rawBody, sig, liveSecret, testSecret) {
   throw lastErr || new Error('No webhook secret configured');
 }
 
-// Adds N months to a date, clamping the day so e.g. 31 Jan + 1 month lands on
-// 28/29 Feb instead of rolling over into March. All arithmetic in UTC so the
-// stored timestamp never depends on the server's local timezone.
-function _addMonthsClamped(date, months) {
-  const d = new Date(date.getTime());
-  const targetIndex = d.getUTCMonth() + months;
-  const targetYear   = d.getUTCFullYear() + Math.floor(targetIndex / 12);
-  const targetMonth  = ((targetIndex % 12) + 12) % 12;
-  const daysInTarget = new Date(Date.UTC(targetYear, targetMonth + 1, 0)).getUTCDate();
-  const day = Math.min(d.getUTCDate(), daysInTarget);
-  return new Date(Date.UTC(targetYear, targetMonth, day, d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds()));
-}
-
-// Reads the current row for a one-time purchase so premium time can be added
-// to whatever the buyer already has, instead of resetting it.
-async function supabaseGetUserOnce(userId, columns) {
-  const url = `${process.env.SUPABASE_URL}/rest/v1/users?id=eq.${encodeURIComponent(userId)}&select=${encodeURIComponent(columns)}`;
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  const resp = await fetch(url, { headers: { apikey: key, Authorization: `Bearer ${key}` } });
-  if (!resp.ok) {
-    const detail = await resp.text().catch(() => '');
-    console.error('[webhook] Supabase GET failed with status:', resp.status, 'detail:', detail);
-    throw new Error('Supabase read failed');
-  }
-  const rows = await resp.json().catch(() => []);
-  return Array.isArray(rows) ? (rows[0] || null) : null;
-}
-
-// Idempotency ledger: one row per applied Checkout Session, keyed by a unique
-// session_id. Stripe can resend the same event on retry, so a 409 here means
-// "already applied" — not an error — and the caller skips granting again. Any
-// other failure throws so the caller 500s and Stripe retries the whole event.
-async function recordOnetimePurchaseOnce(session, plan, packApplied, isTestEvent) {
-  const url = `${process.env.SUPABASE_URL}/rest/v1/onetime_purchases`;
+// Calls the grant_onetime_purchase() Postgres function (SECURITY DEFINER,
+// service_role only — see the SQL Angelo runs). It does the ledger insert and
+// the user grant/extend in a single transaction, so a failure partway through
+// leaves nothing saved and Stripe's retry can always try the whole thing again.
+// Returns the literal string 'applied' or 'already_applied'; throws on any
+// transport/DB error so the caller 500s and Stripe retries.
+async function supabaseGrantOnetimePurchase(session, plan, packApplied, isTestEvent) {
+  const url = `${process.env.SUPABASE_URL}/rest/v1/rpc/grant_onetime_purchase`;
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
   const resp = await fetch(url, {
     method: 'POST',
@@ -295,24 +268,26 @@ async function recordOnetimePurchaseOnce(session, plan, packApplied, isTestEvent
       apikey:          key,
       Authorization:   `Bearer ${key}`,
       'Content-Type':  'application/json',
-      Prefer:          'return=minimal',
     },
     body: JSON.stringify({
-      session_id:   session.id,
-      user_id:      session.metadata?.userId || session.client_reference_id || null,
-      plan,
-      pack:         packApplied,
-      livemode:     !isTestEvent,
-      amount_total: typeof session.amount_total === 'number' ? session.amount_total : null,
+      p_session_id:         session.id,
+      p_user_id:            session.metadata?.userId || session.client_reference_id || null,
+      p_plan:               plan,
+      p_pack:               packApplied,
+      p_livemode:           !isTestEvent,
+      p_amount_total:       typeof session.amount_total === 'number' ? session.amount_total : null,
+      p_stripe_customer_id: session.customer || null,
     }),
   });
-  if (resp.status === 409) return false; // unique violation on session_id — already processed
   if (!resp.ok) {
     const detail = await resp.text().catch(() => '');
-    console.error('[webhook] onetime_purchases insert failed:', resp.status, detail);
-    throw new Error('Supabase write failed');
+    console.error('[webhook] grant_onetime_purchase RPC failed:', resp.status, detail);
+    throw new Error('grant_onetime_purchase failed');
   }
-  return true;
+  // A `returns text` Postgres function comes back from PostgREST as a bare
+  // JSON string — not wrapped in an object.
+  const result = await resp.json().catch(() => null);
+  return typeof result === 'string' ? result : null;
 }
 
 // Grants (or extends) access for a one-time 1 Month / 3 Months / Lifetime
@@ -338,61 +313,26 @@ async function handleOnetimeCheckoutCompleted(res, session, isTestEvent) {
   const packAdded   = session.metadata?.pack === 'true' || session.metadata?.pack_added === 'true';
   const packApplied = packAdded || plan === 'lifetime';
 
-  let fresh;
+  // The insert (idempotency ledger) and the update (grant/extend access) now
+  // happen together, inside grant_onetime_purchase()'s own transaction. If the
+  // update half fails, the insert half is rolled back too, so this session_id
+  // is never recorded as applied and Stripe's retry can always try again —
+  // unlike the previous two-step version, where a failed update after a
+  // successful insert left the buyer paid but ungranted with no way to retry.
+  let result;
   try {
-    fresh = await recordOnetimePurchaseOnce(session, plan, packApplied, isTestEvent);
+    result = await supabaseGrantOnetimePurchase(session, plan, packApplied, isTestEvent);
   } catch (e) {
     throw e; // let the outer handler 500 so Stripe retries
   }
-  if (!fresh) {
+
+  if (result === 'already_applied') {
     console.log('[webhook] one-time checkout.session.completed: session', session.id, 'already applied — skipping');
     return res.status(200).json({ received: true });
   }
-
-  const purchaseDate = new Date(toIso(session.created) || Date.now());
-
-  const current = await supabaseGetUserOnce(
-    userId,
-    'subscription_status,subscription_period_end,coach_tgg_until,success_pack_purchased,stripe_subscription_id'
-  );
-  if (!current) {
-    console.warn('[webhook] one-time checkout.session.completed: no user row for userId', userId);
-    return res.status(200).json({ received: true });
-  }
-
-  const patch = {
-    subscription_status:               'premium',
-    subscription_plan:                 plan,
-    subscription_cancel_at_period_end: false,
-    payment_issue:                     false,
-  };
-
-  if (plan === 'lifetime') {
-    // No end date — ever. Coach TGG is the one part of Lifetime that is
-    // time-boxed, tracked separately so it can lapse without touching the
-    // premium access itself.
-    patch.subscription_period_end = null;
-    const coachBase = (current.coach_tgg_until && new Date(current.coach_tgg_until) > purchaseDate)
-      ? new Date(current.coach_tgg_until)
-      : purchaseDate;
-    patch.coach_tgg_until = _addMonthsClamped(coachBase, 12).toISOString();
-  } else {
-    // Stack onto whatever time is left, rather than resetting it.
-    const existingEnd = current.subscription_period_end ? new Date(current.subscription_period_end) : null;
-    const base = (existingEnd && existingEnd > purchaseDate) ? existingEnd : purchaseDate;
-    patch.subscription_period_end = _addMonthsClamped(base, ONE_TIME_PLAN_MONTHS[plan]).toISOString();
-    // Coach TGG end date is a Lifetime-only concept — never set or cleared here.
-  }
-
-  if (packApplied && current.success_pack_purchased !== true) {
-    patch.success_pack_purchased = true;
-  }
-  if (session.customer) patch.stripe_customer_id = session.customer;
-
-  const updated = await supabasePatchUsers(`id=eq.${encodeURIComponent(userId)}`, patch);
-  if (updated === 0) {
-    console.warn('[webhook] one-time checkout.session.completed: patch matched no row for userId', userId);
-    return res.status(200).json({ received: true });
+  if (result !== 'applied') {
+    console.error('[webhook] grant_onetime_purchase returned unexpected result:', result);
+    throw new Error('grant_onetime_purchase returned unexpected result'); // 500 — Stripe retries
   }
 
   console.log(
