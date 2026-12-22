@@ -3,8 +3,11 @@
  * api/create-onetime-checkout-session.js
  *
  * Creates a Stripe Checkout Session for a ONE-TIME (non-subscription) purchase
- * on behalf of the TGG app — the new 1 Month / 3 Months / Lifetime tiers, with
- * an optional Full SHRM Exam Success Pack add-on.
+ * on behalf of the TGG app — two plans: Practice Pro ($99, 180 days access)
+ * and All-Access Study System ($149, 365 days access, includes the Full SHRM
+ * Exam Success Pack). Replaces the earlier 1 Month / 3 Months / Lifetime +
+ * pack-add-on lineup — there is no pack add-on any more, each plan is one
+ * single-item Checkout Session.
  *
  * TEST MODE ONLY. This endpoint always uses STRIPE_TEST_SECRET_KEY, a separate
  * environment variable from STRIPE_SECRET_KEY (which stays live-only and is
@@ -36,21 +39,13 @@ const ALLOWED_ORIGINS = new Set([
 ]);
 
 // Stripe TEST-mode price IDs (sandbox "Thegreygym" account). One-time ("payment"
-// mode), not subscriptions. Looked up from the test Product catalogue — see the
-// 4 products: SHRM Exam Prep 1/3/Lifetime Access and the Full SHRM Exam Success
-// Pack. These IDs only resolve in Stripe test mode and are meaningless (and
-// harmless) against the live account.
+// mode), not subscriptions. Looked up from the test Product catalogue. These
+// IDs only resolve in Stripe test mode and are meaningless (and harmless)
+// against the live account.
 const PLAN_PRICE_IDS = {
-  '1_month':  'price_1UoIPCHRbRG3VPj5F2SwQudO', // SHRM Exam Prep, 1 Month Access — $49
-  '3_months': 'price_1UoIPXHRbRG3VPj5d7j5Dt8s', // SHRM Exam Prep, 3 Months Access — $99
-  'lifetime': 'price_1UoIPnHRbRG3VPj5FL9BEoAH', // SHRM Exam Prep, Lifetime Access — $199
+  practice_pro: 'price_1UpU8QHRbRG3VPj5SMeErxHA', // Practice Pro (6-Month Access) — $99
+  all_access:   'price_1UpU8rHRbRG3VPj5JzqKJvAH', // All-Access Study System (12-Month Access + Pass Guarantee) — $149
 };
-const PACK_PRICE_ID = 'price_1UoIPxHRbRG3VPj5H3PBLyoq'; // Full SHRM Exam Success Pack — $79
-
-// The pack is only ever offered on 1 Month / 3 Months (Lifetime already
-// includes it). Enforced here too, not just in the UI, so a tampered request
-// can never attach the pack to a Lifetime purchase.
-const PACK_ELIGIBLE_PLANS = new Set(['1_month', '3_months']);
 
 const SUCCESS_URL = 'https://shrm.thegreygym.com/?checkout=success';
 const CANCEL_URL  = 'https://shrm.thegreygym.com/?checkout=cancelled';
@@ -161,11 +156,10 @@ export default async function handler(req, res) {
   }
 
   const { plan, userId, email } = body || {};
-  const addPack = body?.addPack === true; // anything else (missing, "true", 1) is treated as false
 
   const planPriceId = PLAN_PRICE_IDS[plan];
   if (!planPriceId) {
-    return res.status(400).json({ error: 'plan must be "1_month", "3_months", or "lifetime"' });
+    return res.status(400).json({ error: 'plan must be "practice_pro" or "all_access"' });
   }
   if (typeof userId !== 'string' || !userId.trim()) {
     return res.status(400).json({ error: 'userId string is required' });
@@ -174,13 +168,10 @@ export default async function handler(req, res) {
     return res.status(400).json({ error: 'A valid email is required' });
   }
 
-  // Pack can only ever apply to 1 Month / 3 Months — never Lifetime, and never
-  // because a caller merely claims it should. This is the one place that
-  // decides the real line items and metadata, so it is the real guard.
-  const packApplied = addPack && PACK_ELIGIBLE_PLANS.has(plan);
-
+  // One line item, no pack add-on — All-Access already includes the pack
+  // (granted by grant_onetime_purchase() in the database, not by a second
+  // Stripe line item).
   const lineItems = [{ price: planPriceId, quantity: 1 }];
-  if (packApplied) lineItems.push({ price: PACK_PRICE_ID, quantity: 1 });
 
   // ── Create the Stripe Checkout Session (payment mode — one-time, not a
   //    subscription) ──────────────────────────────────────────────────────────
@@ -195,8 +186,7 @@ export default async function handler(req, res) {
       client_reference_id: userId, // unchanged — same convention as the subscription endpoint
       metadata: {
         userId,
-        plan,                              // '1_month' | '3_months' | 'lifetime'
-        pack_added: String(packApplied),   // 'true' | 'false'
+        plan, // 'practice_pro' | 'all_access'
       },
       return_url: SUCCESS_URL + '&session_id={CHECKOUT_SESSION_ID}',
     });

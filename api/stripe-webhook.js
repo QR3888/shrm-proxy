@@ -114,9 +114,13 @@ const SYSTEME_API_URL = 'https://api.systeme.io/api';
 // from the trial campaign and send the paid welcome. The plan itself is segmented
 // from the paid_plan custom field, written twice daily by systeme-paid-sync.
 const PAID_TAG_NAMES = {
-  monthly:   'SHRM App - Paid',
-  quarterly: 'SHRM App - Paid',
-  annual:    'SHRM App - Paid',
+  monthly:      'SHRM App - Paid',
+  quarterly:    'SHRM App - Paid',
+  annual:       'SHRM App - Paid',
+  // One-time plans share the same tag — applied only for LIVE one-time
+  // purchases, from handleOnetimeCheckoutCompleted below.
+  practice_pro: 'SHRM App - Paid',
+  all_access:   'SHRM App - Paid',
 };
 
 async function systemeRequest(path, options = {}) {
@@ -231,7 +235,10 @@ const INACTIVE_STATUSES = new Set(['canceled', 'unpaid', 'incomplete_expired']);
 // which test-mode purchases are allowed to touch real user data.
 const ONE_TIME_TEST_ALLOWLIST = ['angelogonsalves+tggtest@hotmail.com'];
 
-const ONE_TIME_VALID_PLANS = new Set(['1_month', '3_months', 'lifetime']);
+// Old 1_month/3_months/lifetime tiers are kept valid here even though the
+// checkout endpoint no longer sells them, so a late-arriving/retried webhook
+// for an already-started old-tier purchase can still be granted correctly.
+const ONE_TIME_VALID_PLANS = new Set(['1_month', '3_months', 'lifetime', 'practice_pro', 'all_access']);
 
 function _onetimeBuyerEmail(session) {
   return (session?.customer_details?.email || session?.customer_email || '').trim().toLowerCase();
@@ -306,12 +313,13 @@ async function handleOnetimeCheckoutCompleted(res, session, isTestEvent) {
     return res.status(200).json({ received: true });
   }
 
-  // 'pack' is the simple name; 'pack_added' is what create-onetime-checkout-
-  // session.js actually writes today — accept either so the two files can
-  // never silently drift out of sync. Lifetime always counts as including the
-  // pack, regardless of what the session says.
+  // 'pack' is the simple name; 'pack_added' is what the old create-onetime-
+  // checkout-session.js wrote — accept either so an in-flight old-tier session
+  // can never silently drift out of sync. Lifetime and All-Access always count
+  // as including the pack, regardless of what the session says; this is also
+  // enforced again inside grant_onetime_purchase() itself.
   const packAdded   = session.metadata?.pack === 'true' || session.metadata?.pack_added === 'true';
-  const packApplied = packAdded || plan === 'lifetime';
+  const packApplied = packAdded || plan === 'lifetime' || plan === 'all_access';
 
   // The insert (idempotency ledger) and the update (grant/extend access) now
   // happen together, inside grant_onetime_purchase()'s own transaction. If the
@@ -340,6 +348,17 @@ async function handleOnetimeCheckoutCompleted(res, session, isTestEvent) {
     packApplied ? '+ pack' : '(no pack)',
     isTestEvent ? '(test mode)' : '(live)'
   );
+
+  // Systeme.io paid tag — LIVE one-time purchases only, same fire-and-forget
+  // call the subscription flow above uses. applyPaidTag() never throws (every
+  // failure is logged and swallowed inside it), so a Systeme.io outage can
+  // never fail this webhook or make Stripe retry a purchase that already
+  // granted access correctly.
+  if (!isTestEvent) {
+    const email = _onetimeBuyerEmail(session) || null;
+    await applyPaidTag(email, plan);
+  }
+
   return res.status(200).json({ received: true });
 }
 
